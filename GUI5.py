@@ -15,6 +15,8 @@ from pdf2image import convert_from_path
 from djitellopy import Tello
 import random
 import threading
+
+import numpy as np
 import re
 import pandas as pd
 import torch
@@ -150,6 +152,7 @@ class BrainwavesBackend(QObject):
         self.gnb_chain = None          # improved global chain of the selected framework (see _gnb_chain)
         self.gnb_chains = {}           # backend -> ImprovedGaussianNBChain ("torch" = PyTorch, "tensorflow" = TensorFlow, "jax" = JAX)
         self.gnb_subject_chains = {}   # backend -> SubjectSpecificGaussianNBChain
+        self.lightgbm_decoder = None   # LightGBM decoder (prediction-gradient-boosting/lightgbm_inference.py): loaded on first use
         self.gnb_chain_lock = threading.Lock()
         self.gnb_participant_id = os.environ.get("AVATAR_PARTICIPANT_ID", "user")
         self._gnb_calibrating = False
@@ -306,14 +309,12 @@ class BrainwavesBackend(QObject):
         self.current_prediction_result = withheld_result("assessment_pending")
         self.signalQualityChanged.emit("Assessing EEG input...")
         try:
-            if self.current_model == "Band Power + SVM":
-                result = self.run_bandpower_svm()
-            elif self.current_model == "Riemannian + LR":
-                result = self.run_riemannian()
-            elif self.current_model == "Random Forest":
+            if self.current_model == "Random Forest":
                 result = self.run_random_forest_pytorch() if self.current_framework == "PyTorch" else self.run_random_forest_tensorflow()
             elif self.current_model == "GaussianNB":
                 result = self._run_gaussiannb(self.current_framework)      # PyTorch, TensorFlow or JAX chains
+            elif self.current_model == "LightGBM":
+                result = self.run_lightgbm()                                # one global gradient-boosting model
             else:
                 result = self.run_deep_learning_pytorch() if self.current_framework == "PyTorch" else self.run_deep_learning_tensorflow()
         except Exception as error:
@@ -330,7 +331,11 @@ class BrainwavesBackend(QObject):
             self.logMessage.emit(message)
             self.flight_log.insert(0, message)
             self.predictions_log.append({"count": str(len(self.predictions_log) + 1),
-                                         "server": "Synthetic" if self.current_data_mode == "synthetic" else "Quality gate", "label": "WITHHELD"})
+                                         "server": ("Synthetic" if self.current_data_mode == "synthetic"
+                                                    else "Model screen" if self.current_model == "LightGBM" and reason.startswith("inference_failed")
+                                                    else "Source" if self.current_model == "LightGBM"      # no recording, end of file, wrong source
+                                                    else "Quality gate"),
+                                         "label": "WITHHELD"})
         else:
             prediction = result["prediction_label"]
             self.current_prediction_label = prediction
@@ -338,8 +343,14 @@ class BrainwavesBackend(QObject):
             synthetic = result.get("source_kind") == "synthetic"
             replay = self.current_data_mode == "replay" and not synthetic
             source = self._source_suffix(result)
-            self.signalQualityChanged.emit("Synthetic board: test source, capture check bypassed" if synthetic
-                                           else "EEG passed configured quality checks" + source)
+            if synthetic:
+                status = "Synthetic board: test source, capture check bypassed"
+            elif isinstance(quality, dict) and quality.get("screened") == "window":    # LightGBM: the notebook's screen only
+                status = (f"Decoded as in the notebook: {quality['windows_used']}/{quality['windows_total']} windows passed "
+                          f"the model's screen (no capture gate){source}")
+            else:
+                status = "EEG passed configured quality checks" + source
+            self.signalQualityChanged.emit(status)
             self.logMessage.emit(f"Prediction received: {prediction}{source}")
             self._queue_prediction(result)
             self.predictions_log.append({"count": str(len(self.predictions_log) + 1),
@@ -458,54 +469,6 @@ class BrainwavesBackend(QObject):
         if raw.shape[1] < n:
             return None, "Insufficient samples for the GaussianNB 5-window context"
         return dict(capture, raw=raw[:, -n:], sfreq=float(model_sfreq), source_kind="synthetic"), None
-
-    # def run_riemannian(self):
-    #     # Load lazily: existing routes do not require pyRiemann installed.
-    #     from prediction_riemannian.predictor import AvatarRiemannianPredictor
-    #     model_path = os.environ.get("AVATAR_RIEMANNIAN_MODEL")
-    #     if not model_path:
-    #         return self.quality_gate.withhold("Set AVATAR_RIEMANNIAN_MODEL to an independently validated artifact")
-    #     predictor = AvatarRiemannianPredictor(model_path)
-    #     if predictor.artifact.get("task_labels_verified") is not True:
-    #         return self.quality_gate.withhold("task_labels_unverified_experimental_model")
-    #     if self.current_bci_source != "openbci" or self.current_data_mode != "live":
-    #         return self.quality_gate.withhold("Riemannian inference requires verified live OpenBCI acquisition")
-    #     if predictor.assessor.config.policy_id != self.quality_gate.assessor.config.policy_id:
-    #         return self.quality_gate.withhold("Riemannian quality policy differs from GUI policy")
-    #     predictor.gate = self.quality_gate
-    #     processor = BrainFlowDataProcessor(board_id=BoardIds.CYTON_DAISY_BOARD.value,
-    #                                        sample_time=predictor.config.seconds + 1)
-    #     capture = processor.get_quality_capture()
-    #     n = predictor.config.samples
-    #     if capture["raw"].shape[1] < n:
-    #         return self.quality_gate.withhold("Insufficient samples for Riemannian window")
-    #     for name in ("raw", "counters", "timestamps"):
-    #         capture[name] = capture[name][:, -n:] if name == "raw" else capture[name][-n:]
-    #     return predictor.predict_capture(capture)
-
-    # def run_bandpower_svm(self):
-    #     # Load lazily: existing routes do not require extra classifier dependencies installed.
-    #     from prediction_bandpower.predictor import AvatarBandPowerSVMPredictor
-    #     model_path = os.environ.get("AVATAR_BANDPOWER_SVM_MODEL")
-    #     if not model_path:
-    #         return self.quality_gate.withhold("Set AVATAR_BANDPOWER_SVM_MODEL to an independently validated artifact")
-    #     predictor = AvatarBandPowerSVMPredictor(model_path)
-    #     if predictor.artifact.get("task_labels_verified") is not True:
-    #         return self.quality_gate.withhold("task_labels_unverified_experimental_model")
-    #     if self.current_bci_source != "openbci" or self.current_data_mode != "live":
-    #         return self.quality_gate.withhold("Band-power SVM inference requires verified live OpenBCI acquisition")
-    #     if predictor.assessor.config.policy_id != self.quality_gate.assessor.config.policy_id:
-    #         return self.quality_gate.withhold("Band-power SVM quality policy differs from GUI policy")
-    #     predictor.gate = self.quality_gate
-    #     processor = BrainFlowDataProcessor(board_id=BoardIds.CYTON_DAISY_BOARD.value,
-    #                                        sample_time=predictor.config.seconds + 1)
-    #     capture = processor.get_quality_capture()
-    #     n = predictor.config.samples
-    #     if capture["raw"].shape[1] < n:
-    #         return self.quality_gate.withhold("Insufficient samples for Band-power SVM window")
-    #     for name in ("raw", "counters", "timestamps"):
-    #         capture[name] = capture[name][:, -n:] if name == "raw" else capture[name][-n:]
-    #     return predictor.predict_capture(capture)
 
     def _run_quality_gated_remote_rf(self):
         if self.current_bci_source != "openbci":
@@ -953,6 +916,77 @@ class BrainwavesBackend(QObject):
             self.logMessage.emit(f"GaussianNB ({framework}): {decision['label']} ({decision['context_windows']}-window context; "
                                  f"participant '{decision['participant']}' {decision['participant_status']}; {probs})")
         return result
+
+    # ---- LightGBM: one gradient-boosting model for every participant (prediction-gradient-boosting/lightgbm_train.ipynb) ----
+    def _lightgbm_decoder(self):
+        """Load the LightGBM decoder once: the booster saved by the notebook in prediction-gradient-boosting/output and
+        the notebook's filtering, screening and 352 features (lightgbm_inference.py)."""
+        with self.gnb_chain_lock:
+            if self.lightgbm_decoder is None:
+                lgbm_dir = Path(__file__).resolve().parent / "prediction-gradient-boosting"
+                if str(lgbm_dir) not in sys.path:
+                    sys.path.insert(0, str(lgbm_dir))
+                from lightgbm_inference import LightGBMDecoder
+                decoder = LightGBMDecoder()
+                self.lightgbm_decoder = decoder
+                self.logMessage.emit(f"LightGBM decoder loaded: {decoder.n_features} features, {decoder.booster.num_trees()} trees, "
+                                     f"vote over {decoder.context_windows} windows of 2 s per capture "
+                                     f"(held-out recordings accuracy {decoder.heldout_files_accuracy:.2f})")
+            return self.lightgbm_decoder
+
+    def _lightgbm_result(self, decision, source_kind):
+        """An executable result for a capture decoded the notebook's way: the model's window screen (dead channel ->
+        NaN, > 300 uV or a flat line drops the window) is the only check, as in lightgbm_train.ipynb; the capture-level
+        quality gate is not consulted, and the quality record says so (screened="window", capture_gate=False).
+        may_execute needs the same fields the gate fills in. A label outside COMMANDS is withheld."""
+        label = decision["label"]
+        label = "land" if label == "landing" else label
+        quality = dict(usable=True, continuity_checked=True, reasons=[], bad_channels=[], source_kind=source_kind,
+                       screened="window", capture_gate=False,
+                       windows_used=decision["windows_used"], windows_total=decision["windows_total"])
+        if label not in COMMANDS:
+            return withheld_result("missing_or_unsupported_prediction", quality)
+        now = time.monotonic()
+        return dict(status="accepted", command_allowed=True, prediction_label=label, prediction_count=1, quality=quality,
+                    issued_monotonic=now, expires_monotonic=now + self.quality_gate.assessor.config.max_prediction_age_seconds,
+                    confidence=decision["confidence"], source_kind=source_kind)
+
+    def run_lightgbm(self):
+        """The GUI follows lightgbm_train.ipynb: one 4 s capture per press, filtered, cut into three 2 s windows one second
+        apart, each window screened with the notebook's rule (dead channel -> NaN, > 300 uV or a flat line drops it),
+        featurised and voted. There is no capture-level quality gate on this route, as there is none in the notebook;
+        a capture with no usable window is withheld with that reason. Replay and the synthetic board use the same
+        sources as the GaussianNB routes; the synthetic board is scaled into EEG range and marked synthetic."""
+        if self.current_bci_source != "openbci" or self.current_data_mode not in ("live", "replay", "synthetic"):
+            return withheld_result("LightGBM inference requires OpenBCI acquisition: live, a replay recording or the synthetic board")
+        decoder = self._lightgbm_decoder()
+        n = decoder.capture_samples
+        if self.current_data_mode == "synthetic":
+            capture, problem = self._synthetic_capture(decoder.sfreq, int(decoder.capture_seconds) + 2, n)
+            if problem:
+                return withheld_result(problem)
+            raw = np.asarray(capture["raw"], dtype=float)
+            ac = raw - raw.mean(axis=1, keepdims=True)                # the electrode offset is not signal: scale by the swing
+            peak = float(np.abs(ac).max())
+            raw = ac * min(1.0, 250.0 / peak) if peak > 0 else ac    # the board runs at ~900 uV: into the range the screen admits
+            source_kind = "synthetic"
+        else:
+            capture, problem = self._capture(BoardIds.CYTON_DAISY_BOARD.value, int(decoder.capture_seconds) + 2, n)
+            if problem:
+                return withheld_result(problem)
+            if capture["raw"].shape[1] < n:
+                return withheld_result(f"Insufficient samples for the LightGBM {decoder.context_windows}-window vote")
+            raw = np.asarray(capture["raw"], dtype=float)[:, -n:]
+            source_kind = "real"
+        try:
+            decoder.decode(raw)
+        except ValueError as error:
+            return withheld_result(f"inference_failed: {error}")
+        decision = decoder.last_decision
+        probs = ", ".join(f"{k} {v:.2f}" for k, v in decision["probabilities"].items())
+        self.logMessage.emit(f"LightGBM: {decision['label']} (confidence {decision['confidence']:.2f}, "
+                             f"{decision['windows_used']}/{decision['windows_total']} windows usable; {probs})")
+        return self._lightgbm_result(decision, source_kind)
 
     @Slot(str)
     def notWhatIWasThinking(self, manual_action):
