@@ -31,3 +31,7 @@ Data_clean/
 !docs/**/*.csv
 # Second local virtualenv (Python 3.10)
 .venv310/
+
+# Per-participant GaussianNB models and calibrations trained from the GUI: local to each machine
+predictions_local/gnb_users*/
+predictions_local/gnb_calibration*/
