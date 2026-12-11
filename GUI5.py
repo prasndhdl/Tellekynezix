@@ -82,6 +82,9 @@ class BrainwavesBackend(QObject):
     gnbTrainingCueChanged = Signal(dict)  # subject-specific GaussianNB: guided session progress (phase, command, seconds)
     gnbTrainingFinished = Signal(dict)  # subject-specific GaussianNB: session summary (windows, model state, expectation)
     replayRecordingChanged = Signal(str)  # Replay Recording source: file and position while it stands in for the headset, else ""
+    takeoffSucceeded = Signal()  # worker thread -> GUI thread: start the hover keep-alive timer
+    landed = Signal()            # worker thread -> GUI thread: stop the hover keep-alive timer
+    streamRequested = Signal()   # worker thread -> GUI thread: start the camera stream (QTimer must start there)
 
     @Slot()
     def startNaoManual(self):
@@ -213,6 +216,11 @@ class BrainwavesBackend(QObject):
         if hasattr(self, 'tello'):
             self.camera_controller.set_tello_instance(self.tello)
 
+        # Worker-thread results that must be handled on the GUI thread
+        self.takeoffSucceeded.connect(self._on_takeoff_succeeded)
+        self.landed.connect(self._on_landed)
+        self.streamRequested.connect(self.camera_controller.start_camera_stream)
+
         # Initialize BCI connection for brainwave prediction
         if BCI_AVAILABLE:
             try:
@@ -268,15 +276,25 @@ class BrainwavesBackend(QObject):
 
     @Slot()
     def takeoff(self):
-        self.tello.takeoff()
-        self.connected = True
+        # Executed by the drone worker thread (see getDroneAction) so a missing or
+        # slow aircraft (20 s takeoff timeout) never freezes the GUI.
+        self._queue_action('takeoff')
+
+    def _on_takeoff_succeeded(self):
         self.is_flying = True
-        self.hover_timer.start(200) #every 200 ms, the hover callback will be invoked
+        self.hover_timer.start(200)  # every 200 ms, the hover callback will be invoked
         self.logMessage.emit("Hovering")
+
+    def _on_landed(self):
+        self.is_flying = False
+        self.hover_timer.stop()
 
     def hover_callback(self):
         if self.is_flying:
-            self.tello.send_rc_control(0, 0, 0, 0)
+            try:
+                self.tello.send_rc_control(0, 0, 0, 0)
+            except Exception as e:
+                self.logMessage.emit(f"Keep-alive failed: {e}")
 
     @Slot(str)
     def selectModel(self, model_name):
@@ -1214,8 +1232,10 @@ class BrainwavesBackend(QObject):
                     self.logMessage.emit("Taking off")
                     self.flight_log.insert(0, "Taking off")
                     self.action_log.clear()
+                    self.takeoffSucceeded.emit()
 				
                 elif action == 'land':
+                    self.landed.emit()
                     self.tello.land()
                     self.logMessage.emit("Landing")
                     self.flight_log.insert(0, "Landing")
@@ -1228,7 +1248,7 @@ class BrainwavesBackend(QObject):
 					
                 elif action == 'stream':
                     if hasattr(self, 'camera_controller'):
-                        self.camera_controller.start_camera_stream()
+                        self.streamRequested.emit()  # runs on the GUI thread
                         self.logMessage.emit("Starting camera stream")
                         self.flight_log.insert(0, "Starting camera stream")
 						

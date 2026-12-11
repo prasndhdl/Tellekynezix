@@ -29,3 +29,5 @@ Data_clean/
 *.csv
 !Developers/**/*.csv
 !docs/**/*.csv
+# Second local virtualenv (Python 3.10)
+.venv310/
